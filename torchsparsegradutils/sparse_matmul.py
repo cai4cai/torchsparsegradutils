@@ -98,12 +98,11 @@ def sparse_mm(A: torch.Tensor, B: torch.Tensor, *, assume_unique: bool = False) 
     With reentrant checkpointing, validation occurs during backward recomputation.
     Inference mode takes precedence even if enable_grad() is nested inside it.
 
-    Neither option mutates the input or explicitly coalesces unbatched operands.
-    Native kernels may still sort internally. For COO batches with more than
-    one item, block-diagonal assembly coalesces extracted items that are not
-    flagged as coalesced. Extracted items may lose that flag, so pre-coalescing
-    a batch may not avoid further per-item coalescing. The original COO indices
-    are retained for its gradient, independently of the assembly's ordering.
+    Neither option mutates the input or explicitly coalesces it. Native kernels may
+    still sort internally. A batched COO input is assembled into a block-diagonal
+    matrix directly from its indices, so a coalesced batch is not sorted again and
+    the original indices are retained for its gradient. CSR batches are assembled
+    item by item.
 
     See Also
     --------
@@ -184,6 +183,23 @@ def sparse_mm(A: torch.Tensor, B: torch.Tensor, *, assume_unique: bool = False) 
     return cast(torch.Tensor, SparseMatMul.apply(A, B))
 
 
+def _coo_block_diag(A: torch.Tensor) -> torch.Tensor:
+    """Block-diagonal view of a batched ``(b, n, m)`` COO tensor, built from its indices.
+
+    Avoids unbinding the batch, whose items lose their coalesced flag and would be sorted
+    again one by one. Rows ``b * n + r`` and columns ``b * m + c`` keep the order of
+    ``(b, r, c)``, so a coalesced batch gives a coalesced result. Duplicates are not merged.
+    """
+    _, n, m = A.shape
+    batch_idx, row_idx, col_idx = A._indices()
+    return torch.sparse_coo_tensor(
+        torch.stack([batch_idx * n + row_idx, batch_idx * m + col_idx]),
+        A._values(),
+        (A.size(0) * n, A.size(0) * m),
+        is_coalesced=A.is_coalesced(),
+    )
+
+
 class SparseMatMul(torch.autograd.Function):
     r"""Autograd kernel for memory-efficient sparse matrix multiplication.
 
@@ -195,17 +211,25 @@ class SparseMatMul(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, A, B):
+        need_A, need_B = ctx.needs_input_grad
+        is_coo = A.layout == torch.sparse_coo
         ctx.batch_size = B.size()[0] if B.dim() == 3 else None
         ctx.A_shape = A.size()  # (b), n, m
         ctx.B_shape = B.size()  # (b), m, p
+        ctx.layout = A.layout
 
-        # Preserve COO storage order before batch assembly may reorder the slices.
-        # Save only indices, not another copy of the original values.
-        coo_indices = A._indices() if A.layout == torch.sparse_coo and ctx.needs_input_grad[0] else None
-        ctx.coo_is_coalesced = A.is_coalesced() if A.layout == torch.sparse_coo else None
+        # A batched COO gradient is built on the original (batch, row, col) indices, in
+        # their stored order, so keep them (a view, not a copy) before assembly.
+        coo_indices = None
+        if is_coo and need_A and ctx.batch_size is not None:
+            coo_indices = A._indices()
+            ctx.coo_is_coalesced = A.is_coalesced()
+
         A, B = A.detach(), B.detach()
         if ctx.batch_size is not None:
-            if torch.is_inference_mode_enabled() and not A.is_inference():
+            if is_coo and A.sparse_dim() == 3 and A.dense_dim() == 0:
+                A = _coo_block_diag(A)
+            elif torch.is_inference_mode_enabled() and not A.is_inference():
                 # Sparse unbind can fail for tensors created outside inference_mode
                 # (observed on 2.5 and 2.14 nightly). Keep assembly gradient-free.
                 with torch.inference_mode(False), torch.no_grad():
@@ -216,7 +240,11 @@ class SparseMatMul(torch.autograd.Function):
 
         x = sparse_mm_compat(A, B)
 
-        ctx.save_for_backward(A, B, coo_indices)
+        # Keep only what backward reads. The unbatched COO operand is the caller's own
+        # storage, so saving it is free. An assembled batched COO copy is needed only
+        # for the B gradient; the A gradient reads the original indices instead.
+        save_A = need_B or (need_A and not (is_coo and ctx.batch_size is not None))
+        ctx.save_for_backward(A if save_A else None, B if need_A else None, coo_indices)
 
         if ctx.batch_size is not None:
             x = x.view(ctx.batch_size, ctx.A_shape[-2], ctx.B_shape[-1])
@@ -242,15 +270,18 @@ class SparseMatMul(torch.autograd.Function):
 
             # We start by getting the i and j indices:
 
-            if A.layout == torch.sparse_coo:
+            if ctx.layout == torch.sparse_coo:
                 if ctx.batch_size is None:
+                    coo_indices = A._indices()
+                    coo_is_coalesced = A.is_coalesced()
                     A_row_idx, A_col_idx = coo_indices
                 else:
+                    coo_is_coalesced = ctx.coo_is_coalesced
                     batch_idx, row_idx, col_idx = coo_indices
                     # Address block-diagonal rows in the original stored order.
                     A_row_idx = batch_idx * ctx.A_shape[-2] + row_idx
                     A_col_idx = batch_idx * ctx.A_shape[-1] + col_idx
-            elif A.layout == torch.sparse_csr:
+            elif ctx.layout == torch.sparse_csr:
                 A_col_idx = A.col_indices()
                 A_crow_idx = A.crow_indices()
                 # Uncompress row indices:
@@ -258,7 +289,7 @@ class SparseMatMul(torch.autograd.Function):
                     torch.arange(A.size()[0], device=A.device), A_crow_idx[1:] - A_crow_idx[:-1]
                 )
             else:
-                raise ValueError(f"Unsupported layout: {A.layout}")
+                raise ValueError(f"Unsupported layout: {ctx.layout}")
 
             if ctx.batch_size is not None:
                 grad_for_A = grad.reshape(-1, grad.size(-1))
@@ -272,12 +303,12 @@ class SparseMatMul(torch.autograd.Function):
             gradA = (grad_select * B_select).sum(dim=1)
 
             # Create a sparse matrix of the gradient with respect to the nnz of A
-            if A.layout == torch.sparse_coo:
-                gradA = torch.sparse_coo_tensor(coo_indices, gradA, ctx.A_shape, is_coalesced=ctx.coo_is_coalesced)
-            elif A.layout == torch.sparse_csr:
+            if ctx.layout == torch.sparse_coo:
+                gradA = torch.sparse_coo_tensor(coo_indices, gradA, ctx.A_shape, is_coalesced=coo_is_coalesced)
+            elif ctx.layout == torch.sparse_csr:
                 gradA = torch.sparse_csr_tensor(A.crow_indices(), A_col_idx, gradA, A.shape)
 
-            if ctx.batch_size is not None and A.layout == torch.sparse_csr:
+            if ctx.batch_size is not None and ctx.layout == torch.sparse_csr:
                 shapes = ctx.A_shape[0] * (ctx.A_shape[-2:],)
                 gradA = stack_csr(list(sparse_block_diag_split(gradA, *shapes)))
 

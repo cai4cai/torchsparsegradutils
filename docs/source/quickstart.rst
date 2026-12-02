@@ -68,9 +68,8 @@ The returned A gradient preserves the stored indices, entry count and order of
 the actual input to ``sparse_mm``, including for batched COO. This does not promise
 to preserve duplicates in an earlier tensor that was coalesced before the call.
 Neither option modifies the input. Native kernels may still sort internally.
-For COO batches with more than one item, block-diagonal assembly coalesces
-extracted items that are not flagged as coalesced. Extracted items may lose that
-flag, so pre-coalescing a batch may not avoid further per-item coalescing.
+A batched COO input is assembled into a block-diagonal matrix directly from its
+indices, so a coalesced batch is not sorted again.
 
 Batched Operations
 ~~~~~~~~~~~~~~~~~~

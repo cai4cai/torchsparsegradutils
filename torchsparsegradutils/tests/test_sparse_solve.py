@@ -677,3 +677,15 @@ def test_solve_backward_B_only(A_layout, device, value_dtype, index_dtype):
     atol, rtol = Tolerances.iterative(value_dtype)
     assert A.grad is None
     assert torch.allclose(B.grad, B_ref.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("device", DEVICES, ids=str)
+def test_generic_solve_under_no_grad_returns_untracked_result(device):
+    A = torch.tensor([[4.0, 1.0], [1.0, 3.0]], dtype=torch.float64, device=device).to_sparse_csr().requires_grad_()
+    B = torch.ones(2, dtype=torch.float64, device=device, requires_grad=True)
+    with torch.no_grad():
+        x = sparse_generic_solve(A, B, solve=linear_cg)
+    assert not x.requires_grad
+    assert x.grad_fn is None
+    # With gradients enabled the result is tracked as before.
+    assert sparse_generic_solve(A, B, solve=linear_cg).requires_grad
