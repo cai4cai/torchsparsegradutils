@@ -386,7 +386,9 @@ def test_saved_tensors_follow_needed_gradients(device, batch_size, need_a, need_
     a = torch.sparse_coo_tensor(indices, values, shape).coalesce()
     a = a.detach().requires_grad_(need_a)
     b = torch.ones((*shape[:-2], 3, 2), dtype=values.dtype, device=device, requires_grad=need_b)
-    saved_a, saved_b, saved_indices = sparse_mm(a, b).grad_fn.saved_tensors
+    # Keep the output alive while inspecting its saved tensors (observed on PyTorch 2.5).
+    out = sparse_mm(a, b)
+    saved_a, saved_b, saved_indices = out.grad_fn.saved_tensors
     assert (saved_b is not None) == need_a
     assert (saved_indices is not None) == (need_a and batch_size is not None)
     # The assembled batched copy is kept only for the B gradient; the unbatched operand is the caller's.
