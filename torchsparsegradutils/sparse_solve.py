@@ -168,8 +168,6 @@ class SparseTriangularSolve(torch.autograd.Function):
         ctx.unitriangular = unitriangular
         ctx.transpose = transpose
 
-        grad_flag = A.requires_grad or B.requires_grad
-
         if ctx.batch_size is not None:
             A = sparse_block_diag(*A)
             B = B.reshape(-1, B.size(-1))
@@ -182,7 +180,6 @@ class SparseTriangularSolve(torch.autograd.Function):
             A.detach(), B.detach(), upper=upper, unitriangular=unitriangular, transpose=transpose
         )
 
-        x.requires_grad = grad_flag
         ctx.save_for_backward(A, x.detach())
 
         if ctx.batch_size is not None:
@@ -521,7 +518,6 @@ class SparseGenericSolve(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, A, B, solve, transpose_solve, kwargs):
-        grad_flag = A.requires_grad or B.requires_grad
         ctx.solve = solve
         ctx.transpose_solve = transpose_solve
         ctx.kwargs = kwargs  # Store kwargs for backward pass
@@ -531,8 +527,6 @@ class SparseGenericSolve(torch.autograd.Function):
         # Ensure output dtype matches input dtype
         if x.dtype != A.dtype:
             x = x.to(dtype=A.dtype)
-
-        x.requires_grad = grad_flag
 
         ctx.save_for_backward(A, x)
         return x
