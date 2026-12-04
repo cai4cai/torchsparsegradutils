@@ -273,10 +273,8 @@ class SparseMatMul(torch.autograd.Function):
             if ctx.layout == torch.sparse_coo:
                 if ctx.batch_size is None:
                     coo_indices = A._indices()
-                    coo_is_coalesced = A.is_coalesced()
                     A_row_idx, A_col_idx = coo_indices
                 else:
-                    coo_is_coalesced = ctx.coo_is_coalesced
                     batch_idx, row_idx, col_idx = coo_indices
                     # Address block-diagonal rows in the original stored order.
                     A_row_idx = batch_idx * ctx.A_shape[-2] + row_idx
@@ -304,6 +302,7 @@ class SparseMatMul(torch.autograd.Function):
 
             # Create a sparse matrix of the gradient with respect to the nnz of A
             if ctx.layout == torch.sparse_coo:
+                coo_is_coalesced = A.is_coalesced() if ctx.batch_size is None else ctx.coo_is_coalesced
                 gradA = torch.sparse_coo_tensor(coo_indices, gradA, ctx.A_shape, is_coalesced=coo_is_coalesced)
             elif ctx.layout == torch.sparse_csr:
                 gradA = torch.sparse_csr_tensor(A.crow_indices(), A_col_idx, gradA, A.shape)
