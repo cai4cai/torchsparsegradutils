@@ -359,3 +359,37 @@ def test_stacked_trainable_unique_coo_value_gradients(device, batch_size):
         torch.autograd.grad(expected, reference_values, upstream),
     ):
         torch.testing.assert_close(actual_grad, expected_grad)
+
+
+@pytest.mark.parametrize("device", DEVICES, ids=str)
+@pytest.mark.parametrize("batch_size", [1, 3])
+def test_coalesced_batch_forward_does_not_coalesce_items(device, batch_size, monkeypatch):
+    indices, values, shape = make_coo(device, batch_size)
+    a = torch.sparse_coo_tensor(indices, values, shape).coalesce()
+    b = torch.arange(1, 2 * batch_size * 3 + 1, dtype=values.dtype, device=device).reshape(batch_size, 3, 2)
+    expected = a.to_dense() @ b
+
+    def forbidden(self, *args, **kwargs):
+        raise AssertionError("per-item coalesce during batched assembly")
+
+    monkeypatch.setattr(torch.Tensor, "coalesce", forbidden)
+    with torch.sparse.check_sparse_tensor_invariants():
+        torch.testing.assert_close(sparse_mm(a, b), expected)
+        torch.testing.assert_close(sparse_mm(a, b, assume_unique=True), expected)
+
+
+@pytest.mark.parametrize("device", DEVICES, ids=str)
+@pytest.mark.parametrize("batch_size", [None, 3])
+@pytest.mark.parametrize("need_a,need_b", [(True, False), (False, True), (True, True)])
+def test_saved_tensors_follow_needed_gradients(device, batch_size, need_a, need_b):
+    indices, values, shape = make_coo(device, batch_size)
+    a = torch.sparse_coo_tensor(indices, values, shape).coalesce()
+    a = a.detach().requires_grad_(need_a)
+    b = torch.ones((*shape[:-2], 3, 2), dtype=values.dtype, device=device, requires_grad=need_b)
+    # Keep the output alive while inspecting its saved tensors (observed on PyTorch 2.5).
+    out = sparse_mm(a, b)
+    saved_a, saved_b, saved_indices = out.grad_fn.saved_tensors
+    assert (saved_b is not None) == need_a
+    assert (saved_indices is not None) == (need_a and batch_size is not None)
+    # The assembled batched copy is kept only for the B gradient; the unbatched operand is the caller's.
+    assert (saved_a is not None) == (need_b or (need_a and batch_size is None))
