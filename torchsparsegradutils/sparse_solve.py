@@ -470,15 +470,28 @@ def sparse_generic_solve(
     >>> from torchsparsegradutils.utils import JacobiPreconditioner
     >>> x = sparse_generic_solve(A, B, preconditioner=JacobiPreconditioner)
 
-    >>> # With gradients (A.grad is sparse)
+    Earlier versions reused a plain callable passed as ``preconditioner`` for
+    the backward solve. When grad mode is enabled and either ``A`` or ``B``
+    requires gradients, also pass ``transpose_preconditioner``. Here the
+    preconditioner is diagonal and therefore symmetric, so the same callable
+    applies in both directions. For a nonsymmetric preconditioner, supply a
+    second callable that applies :math:`\mathbf{M}^{-\top}`.
+
     >>> A.requires_grad_(True)  # doctest: +ELLIPSIS
     tensor(...)
     >>> B.requires_grad_(True)  # doctest: +ELLIPSIS
     tensor(...)
-    >>> x = sparse_generic_solve(A, B)
+    >>> inv_diag = torch.diag(torch.tensor([0.25, 0.25, 0.5]))
+    >>> def precondition(v):
+    ...     return inv_diag @ v
+    >>> x = sparse_generic_solve(A, B, solve=linear_cg, preconditioner=precondition,
+    ...                          transpose_preconditioner=precondition)
     >>> x.sum().backward()
     >>> A.grad.is_sparse
     True
+
+    For a symmetric system, :func:`sparse_generic_symmetric_solve` accepts
+    ``preconditioner=precondition`` once and reuses it for the backward solve.
 
     >>> # Dense A is also supported (A.grad is then dense)
     >>> A_dense = A.detach().to_dense().requires_grad_(True)
